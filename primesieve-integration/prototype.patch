@@ -1,0 +1,618 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2906666..0b03457 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -101,6 +101,7 @@ set(LIB_SRC src/api-c.cpp
+             src/popcount.cpp
+             src/PreSieve.cpp
+             src/PrimeSieveClass.cpp
++            src/PseudosquaresTest.cpp
+             src/RiemannR.cpp
+             src/SievingPrimes.cpp
+             src/util.cpp)
+diff --git a/src/Erat.cpp b/src/Erat.cpp
+index a14aab0..2c1986b 100644
+--- a/src/Erat.cpp
++++ b/src/Erat.cpp
+@@ -75,6 +75,18 @@ void Erat::init(uint64_t start,
+ 
+   start_ = start;
+   stop_ = stop;
++  maxSievingPrime_ = isqrt(stop);
++
++  // Single dispatch point: sieve short intervals using the
++  // Pseudosquares Prime Sieve, i.e. sieve using the primes <= s
++  // and remove the remaining composites using the pseudosquares
++  // prime test (in crossOff()).
++  uint64_t s = PseudosquaresTest::getSievingLimit(start, stop);
++  if (s)
++  {
++    maxSievingPrime_ = s;
++    pseudosquaresTest_.init(stop, s);
++  }
+ 
+   // Convert KiB to bytes
+   uint64_t maxSieveBytes = maxSieveSize << 10;
+@@ -99,7 +111,7 @@ uint64_t Erat::getL1CacheSize()
+ void Erat::initAlgorithms(uint64_t maxSieveBytes,
+                           MemoryPool& memoryPool)
+ {
+-  uint64_t sqrtStop = isqrt(stop_);
++  uint64_t sqrtStop = maxSievingPrime_;
+   uint64_t l1CacheSize = getL1CacheSize();
+   l1CacheSize = inBetween(16 << 10, l1CacheSize, 8192 << 10);
+ 
+@@ -283,7 +295,6 @@ void Erat::sieveLastSegment()
+ 
+   preSieve();
+   mergeOverflow();
+-  crossOff();
+ 
+   // unset bits > stop
+   uint8_t* sieve = (uint8_t*) sieve_.data();
+@@ -294,6 +305,10 @@ void Erat::sieveLastSegment()
+   for (; i % sizeof(uint64_t); i++)
+     sieve[i] = 0;
+ 
++  // After unsetting the bits > stop, as the pseudosquares
++  // prime test must not see numbers > stop (> 2^64).
++  crossOff();
++
+   segmentLow_ = stop_;
+ }
+ 
+@@ -349,6 +364,8 @@ void Erat::crossOff()
+     eratMedium_.crossOff(sieve_);
+   if (eratBig_.hasSievingPrimes())
+     eratBig_.crossOff(sieve_);
++  if (pseudosquaresTest_.isEnabled())
++    pseudosquaresTest_.crossOff(sieve_, segmentLow_);
+ }
+ 
+ } // namespace
+diff --git a/src/Erat.hpp b/src/Erat.hpp
+index 703cb0c..33bdbf6 100644
+--- a/src/Erat.hpp
++++ b/src/Erat.hpp
+@@ -13,6 +13,7 @@
+ #include "EratSmall.hpp"
+ #include "EratMedium.hpp"
+ #include "EratBig.hpp"
++#include "PseudosquaresTest.hpp"
+ 
+ #include <primesieve/forward.hpp>
+ #include <primesieve/macros.hpp>
+@@ -35,6 +36,7 @@ class Erat
+ {
+ public:
+   uint64_t getStop() const;
++  uint64_t getMaxSievingPrime() const { return maxSievingPrime_; }
+ 
+ protected:
+   /// Sieve primes >= start_
+@@ -56,6 +58,9 @@ protected:
+   static uint64_t nextPrime(uint64_t, uint64_t);
+ 
+ private:
++  /// Sieve using the primes <= maxSievingPrime_, it is < sqrt(stop_)
++  /// if the Pseudosquares Prime Sieve is used
++  uint64_t maxSievingPrime_ = 0;
+   uint64_t maxEratSmall_ = 0;
+   uint64_t maxEratMedium_ = 0;
+   /// Size of the overflow area after the sieve array
+@@ -66,6 +71,7 @@ private:
+   EratSmall eratSmall_;
+   EratBig eratBig_;
+   EratMedium eratMedium_;
++  PseudosquaresTest pseudosquaresTest_;
+   static uint64_t byteRemainder(uint64_t);
+   static uint64_t getL1CacheSize();
+   void initAlgorithms(uint64_t maxSieveBytes, MemoryPool&);
+diff --git a/src/IteratorHelper.cpp b/src/IteratorHelper.cpp
+index c7be372..b0f3015 100644
+--- a/src/IteratorHelper.cpp
++++ b/src/IteratorHelper.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "IteratorHelper.hpp"
+ #include "PrimeGenerator.hpp"
++#include "PseudosquaresTest.hpp"
+ 
+ #include <primesieve/config.hpp>
+ #include <primesieve/pmath.hpp>
+@@ -24,8 +25,33 @@ using namespace primesieve;
+ 
+ namespace {
+ 
++/// The Pseudosquares Prime Sieve has no O(sqrt(n)) initialization
++/// overhead, hence we start with a small distance (about 2^10
++/// primes) and increase it until the sieve of Eratosthenes is
++/// faster, i.e. until dist > PseudosquaresTest::maxDistance().
++///
++uint64_t pssDist(uint64_t n, uint64_t dist)
++{
++  uint64_t pssMaxDist = PseudosquaresTest::maxDistance(n);
++  if (!pssMaxDist)
++    return 0;
++
++  double logn = std::log(std::max(10.0, (double) n));
++  uint64_t pssMinDist = (uint64_t) ((1 << 10) * logn);
++  dist = std::max(dist * 4, pssMinDist);
++
++  if (dist <= pssMaxDist)
++    return dist;
++  else
++    return 0;
++}
++
+ uint64_t getNextDist(uint64_t start, uint64_t dist)
+ {
++  uint64_t pss = pssDist(start, dist);
++  if (pss)
++    return pss;
++
+   uint64_t minDist = (uint64_t) std::sqrt(start);
+   uint64_t maxDist = 1ull << 60;
+ 
+@@ -36,6 +62,10 @@ uint64_t getNextDist(uint64_t start, uint64_t dist)
+ 
+ uint64_t getPrevDist(uint64_t stop, uint64_t dist)
+ {
++  uint64_t pss = pssDist(stop, dist);
++  if (pss)
++    return pss;
++
+   double x = std::max(10.0, (double) stop);
+   uint64_t logx = (uint64_t) std::log(x);
+   uint64_t minDist = (config::MIN_CACHE_ITERATOR / sizeof(uint64_t)) * logx;
+diff --git a/src/PseudosquaresTest.cpp b/src/PseudosquaresTest.cpp
+new file mode 100644
+index 0000000..f081f08
+--- /dev/null
++++ b/src/PseudosquaresTest.cpp
+@@ -0,0 +1,378 @@
++///
++/// @file  PseudosquaresTest.cpp
++/// @brief PROTOTYPE (design validation only). Pseudosquares prime
++///        test for 64-bit integers using Montgomery arithmetic,
++///        applied to the 1 bits of primesieve's sieve array.
++///
++/// Copyright (C) 2026 Kim Walisch, <kim.walisch@gmail.com>
++///
++/// This file is distributed under the BSD License. See the COPYING
++/// file in the top level directory.
++///
++
++#include "PseudosquaresTest.hpp"
++#include "PreSieve.hpp"
++
++#include <primesieve/ctz.hpp>
++#include <primesieve/forward.hpp>
++#include <primesieve/macros.hpp>
++#include <primesieve/pmath.hpp>
++#include <primesieve/util.hpp>
++#include <primesieve/Vector.hpp>
++
++#include <stdint.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++
++using namespace primesieve;
++
++namespace {
++
++/// Prime bases (first 59 primes, up to 277)
++const Array<uint64_t, 59> smallPrimes =
++{
++    2,   3,   5,   7,  11,  13,  17,  19,  23,  29,
++   31,  37,  41,  43,  47,  53,  59,  61,  67,  71,
++   73,  79,  83,  89,  97, 101, 103, 107, 109, 113,
++  127, 131, 137, 139, 149, 151, 157, 163, 167, 173,
++  179, 181, 191, 193, 197, 199, 211, 223, 227, 229,
++  233, 239, 241, 251, 257, 263, 269, 271, 277
++};
++
++/// pseudosquares[i] = L_p with p = smallPrimes[i]. L_277 > 2^64
++/// is saturated to 2^64-1, every n < 2^64 is < L_277.
++/// Note: Table 1 of arXiv:1001.3316 misprints L_229 as
++/// 196640148121928601 (divisible by 3), the value below is the
++/// only one-digit correction that satisfies the definition.
++const Array<uint64_t, 59> pseudosquares =
++{
++  17ull, 73ull, 241ull, 1009ull, 2641ull, 8089ull, 18001ull,
++  53881ull, 87481ull, 117049ull, 515761ull, 1083289ull, 3206641ull,
++  3818929ull, 9257329ull, 22000801ull, 48473881ull, 48473881ull,
++  175244281ull, 427733329ull, 427733329ull, 898716289ull,
++  2805544681ull, 2805544681ull, 2805544681ull, 10310263441ull,
++  23616331489ull, 85157610409ull, 85157610409ull, 196265095009ull,
++  196265095009ull, 2871842842801ull, 2871842842801ull,
++  2871842842801ull, 26250887023729ull, 26250887023729ull,
++  112434732901969ull, 112434732901969ull, 112434732901969ull,
++  178936222537081ull, 178936222537081ull, 696161110209049ull,
++  696161110209049ull, 2854909648103881ull, 6450045516630769ull,
++  6450045516630769ull, 11641399247947921ull, 11641399247947921ull,
++  190621428905186449ull, 196640248121928601ull,
++  712624335095093521ull, 1773855791877850321ull,
++  2327687064124474441ull, 6384991873059836689ull,
++  8019204661305419761ull, 10198100582046287689ull,
++  10198100582046287689ull, 10198100582046287689ull,
++  18446744073709551615ull
++};
++
++ALWAYS_INLINE uint64_t mulHigh(uint64_t a, uint64_t b)
++{
++  return (uint64_t) (((__uint128_t) a * b) >> 64);
++}
++
++ALWAYS_INLINE uint64_t mul128(uint64_t a, uint64_t b, uint64_t* hi)
++{
++  __uint128_t p = (__uint128_t) a * b;
++  *hi = (uint64_t) (p >> 64);
++  return (uint64_t) p;
++}
++
++/// Montgomery arithmetic modulo an odd n < 2^64, R = 2^64.
++/// All values are canonical i.e. < n, hence they can be
++/// compared with one and minusOne directly.
++///
++struct Montgomery
++{
++  uint64_t n;
++  uint64_t nInv;
++  uint64_t one;
++  uint64_t minusOne;
++  uint64_t r2;
++
++  explicit Montgomery(uint64_t modulus) : n(modulus)
++  {
++    ASSERT(n % 2 == 1);
++    // Newton's method: n^-1 mod 2^64
++    uint64_t inv = (3 * n) ^ 2;
++    inv *= 2 - n * inv;
++    inv *= 2 - n * inv;
++    inv *= 2 - n * inv;
++    inv *= 2 - n * inv;
++    ASSERT(inv * n == 1);
++    nInv = inv;
++    one = (0 - n) % n;
++    minusOne = n - one;
++    r2 = (uint64_t) (((__uint128_t) one << 64) % n);
++  }
++
++  /// REDC(a * b) for a, b < n, correct for all odd n < 2^64
++  ALWAYS_INLINE uint64_t mul(uint64_t a, uint64_t b) const
++  {
++    uint64_t hi;
++    uint64_t lo = mul128(a, b, &hi);
++    uint64_t m = lo * nInv;
++    uint64_t mnHi = mulHigh(m, n);
++    uint64_t res = hi - mnHi;
++    if (hi < mnHi)
++      res += n;
++    return res;
++  }
++
++  ALWAYS_INLINE uint64_t add(uint64_t a, uint64_t b) const
++  {
++    uint64_t t = n - b;
++    return (a >= t) ? a - t : a + b;
++  }
++
++  ALWAYS_INLINE uint64_t convertIn(uint64_t a) const
++  {
++    return mul(a, r2);
++  }
++
++  /// 2^e mod n, multiplication by 2 is a modular addition
++  uint64_t pow2(uint64_t e) const
++  {
++    ASSERT(e > 0);
++    uint64_t r = add(one, one);
++    uint64_t mask = 1ull << ilog2(e);
++
++    for (mask >>= 1; mask; mask >>= 1)
++    {
++      r = mul(r, r);
++      if (e & mask)
++        r = add(r, r);
++    }
++
++    return r;
++  }
++
++  uint64_t pow(uint64_t base, uint64_t e) const
++  {
++    ASSERT(e > 0);
++    uint64_t b = convertIn(base);
++    uint64_t r = b;
++    uint64_t mask = 1ull << ilog2(e);
++
++    for (mask >>= 1; mask; mask >>= 1)
++    {
++      r = mul(r, r);
++      if (e & mask)
++        r = mul(r, b);
++    }
++
++    return r;
++  }
++
++  /// 4 independent exponentiations expose instruction level
++  /// parallelism (the latency of mul() is the bottleneck).
++  void pow4(const uint64_t* bases, uint64_t e, uint64_t* res) const
++  {
++    ASSERT(e > 0);
++    uint64_t b0 = convertIn(bases[0]);
++    uint64_t b1 = convertIn(bases[1]);
++    uint64_t b2 = convertIn(bases[2]);
++    uint64_t b3 = convertIn(bases[3]);
++    uint64_t r0 = b0, r1 = b1, r2_ = b2, r3 = b3;
++    uint64_t mask = 1ull << ilog2(e);
++
++    for (mask >>= 1; mask; mask >>= 1)
++    {
++      r0 = mul(r0, r0);
++      r1 = mul(r1, r1);
++      r2_ = mul(r2_, r2_);
++      r3 = mul(r3, r3);
++
++      if (e & mask)
++      {
++        r0 = mul(r0, b0);
++        r1 = mul(r1, b1);
++        r2_ = mul(r2_, b2);
++        r3 = mul(r3, b3);
++      }
++    }
++
++    res[0] = r0;
++    res[1] = r1;
++    res[2] = r2_;
++    res[3] = r3;
++  }
++};
++
++enum { MODE_AUTO, MODE_OFF, MODE_FORCE };
++
++/// PROTOTYPE ONLY: tuning knobs read from environment variables
++struct Settings
++{
++  int mode = MODE_AUTO;
++  double factor = 1.0;
++  double sFactor = 4.0;
++  double minStop = 1e10;
++
++  Settings()
++  {
++    const char* m = std::getenv("PSS_MODE");
++    if (m && !std::strcmp(m, "off")) mode = MODE_OFF;
++    if (m && !std::strcmp(m, "force")) mode = MODE_FORCE;
++    if (const char* f = std::getenv("PSS_FACTOR")) factor = std::atof(f);
++    if (const char* s = std::getenv("PSS_SFACTOR")) sFactor = std::atof(s);
++    if (const char* s = std::getenv("PSS_MINSTOP")) minStop = std::atof(s);
++  }
++};
++
++const Settings& settings()
++{
++  static const Settings s;
++  return s;
++}
++
++} // namespace
++
++namespace primesieve {
++
++uint64_t PseudosquaresTest::maxDistance(uint64_t stop)
++{
++  const Settings& cfg = settings();
++
++  if (cfg.mode == MODE_OFF ||
++      (double) stop < cfg.minStop)
++    return 0;
++  if (cfg.mode == MODE_FORCE)
++    return std::numeric_limits<uint64_t>::max();
++
++  return (uint64_t) (cfg.factor * std::cbrt((double) stop));
++}
++
++uint64_t PseudosquaresTest::getSievingLimit(uint64_t start, uint64_t stop)
++{
++  if (start > stop ||
++      stop - start > maxDistance(stop))
++    return 0;
++
++  // Sieve with the primes <= s, s ~ dist (Sorenson)
++  uint64_t dist = stop - start;
++  double s = settings().sFactor * (double) dist;
++  s = std::max(s, 1000.0);
++  uint64_t sqrtStop = isqrt(stop);
++  uint64_t maxSievingPrime = std::min((uint64_t) s, sqrtStop / 4);
++
++  // All survivors must be > s^2, they are tested using the
++  // pseudosquares prime test (instead of being proven prime
++  // by sieving).
++  if (maxSievingPrime <= PreSieve::getMaxPrime() ||
++      maxSievingPrime >= start / maxSievingPrime)
++    return 0;
++
++  return maxSievingPrime;
++}
++
++/// Pick the smallest prime p such that L_p > stop / s
++void PseudosquaresTest::init(uint64_t stop, uint64_t maxSievingPrime)
++{
++  uint64_t q = stop / maxSievingPrime;
++  std::size_t i = 1;
++
++  while (pseudosquares[i] <= q)
++    i++;
++
++  ASSERT(i < pseudosquares.size());
++  maxBaseIdx_ = i;
++}
++
++/// Lukes, Patterson, Williams: n has no prime factor <= s and
++/// n / s < L_p. n is prime iff q^((n-1)/2) = +-1 (mod n) for all
++/// primes q <= p, 2^((n-1)/2) = -1 if n = 5 (mod 8) and some
++/// q^((n-1)/2) = -1 if n = 1 (mod 8) (with fallback, see the
++/// README of the Pseudosquares-Prime-Sieve repo).
++///
++bool PseudosquaresTest::isPrime(uint64_t n) const
++{
++  ASSERT(n % 2 == 1);
++  Montgomery mont(n);
++  uint64_t e = n >> 1;
++  uint64_t one = mont.one;
++  uint64_t minusOne = mont.minusOne;
++
++  uint64_t r = mont.pow2(e);
++  bool foundMinusOne = (r == minusOne);
++
++  if ((n & 7) == 5 && !foundMinusOne)
++    return false;
++  if (r != one && !foundMinusOne)
++    return false;
++
++  std::size_t i = 1;
++  std::size_t maxIdx = maxBaseIdx_;
++
++  for (; i + 3 <= maxIdx; i += 4)
++  {
++    uint64_t res[4];
++    mont.pow4(&smallPrimes[i], e, res);
++
++    for (int j = 0; j < 4; j++)
++    {
++      if (res[j] == minusOne)
++        foundMinusOne = true;
++      else if (res[j] != one)
++        return false;
++    }
++  }
++
++  for (; i <= maxIdx; i++)
++  {
++    r = mont.pow(smallPrimes[i], e);
++    if (r == minusOne)
++      foundMinusOne = true;
++    else if (r != one)
++      return false;
++  }
++
++  if ((n & 7) == 1 && !foundMinusOne)
++  {
++    for (i = maxIdx + 1; i < smallPrimes.size(); i++)
++    {
++      r = mont.pow(smallPrimes[i], e);
++      if (r == minusOne)
++        return true;
++      if (r != one)
++        return false;
++      if (pseudosquares[i] > n)
++        return false;
++    }
++
++    return false;
++  }
++
++  return true;
++}
++
++/// Remove the composites (with all prime factors > s) from
++/// the sieve array. Uses the same bit layout as the rest of
++/// primesieve: bit k of byte i is low + 30 * i + offsets[k].
++///
++void PseudosquaresTest::crossOff(Vector<uint64_t>& sieve, uint64_t segmentLow) const
++{
++  uint64_t* words = sieve.data();
++  uint64_t low = segmentLow;
++
++  for (std::size_t i = 0; i < sieve.size(); i++, low += 240)
++  {
++    uint64_t bits = to_littleendian(words[i]);
++    uint64_t composites = 0;
++
++    for (uint64_t b = bits; b != 0; b &= b - 1)
++    {
++      uint64_t n = low + bitValues[ctz64(b)];
++      if (!isPrime(n))
++        composites |= b & (0 - b);
++    }
++
++    if (composites)
++      words[i] = to_littleendian(bits & ~composites);
++  }
++}
++
++} // namespace
+diff --git a/src/PseudosquaresTest.hpp b/src/PseudosquaresTest.hpp
+new file mode 100644
+index 0000000..c51cbd8
+--- /dev/null
++++ b/src/PseudosquaresTest.hpp
+@@ -0,0 +1,48 @@
++///
++/// @file  PseudosquaresTest.hpp
++/// @brief PROTOTYPE (design validation only). The Pseudosquares
++///        Prime Sieve (Sorenson 2006) = sieve of Eratosthenes with
++///        sieving primes <= s (Erat) followed by the pseudosquares
++///        prime test, which removes the remaining composites (whose
++///        prime factors are all > s) from the sieve array.
++///
++/// Copyright (C) 2026 Kim Walisch, <kim.walisch@gmail.com>
++///
++/// This file is distributed under the BSD License. See the COPYING
++/// file in the top level directory.
++///
++
++#ifndef PSEUDOSQUARESTEST_HPP
++#define PSEUDOSQUARESTEST_HPP
++
++#include <primesieve/macros.hpp>
++#include <primesieve/Vector.hpp>
++
++#include <stdint.h>
++#include <cstddef>
++
++namespace primesieve {
++
++class PseudosquaresTest
++{
++public:
++  /// Dispatch policy: largest distance (stop - start) for
++  /// which the Pseudosquares Prime Sieve is used, 0 if never.
++  static uint64_t maxDistance(uint64_t stop);
++  /// Returns the max sieving prime s if [start, stop] should be
++  /// sieved using the Pseudosquares Prime Sieve, else 0.
++  static uint64_t getSievingLimit(uint64_t start, uint64_t stop);
++
++  void init(uint64_t stop, uint64_t maxSievingPrime);
++  bool isEnabled() const { return maxBaseIdx_ != 0; }
++  NOINLINE void crossOff(Vector<uint64_t>& sieve, uint64_t segmentLow) const;
++  bool isPrime(uint64_t n) const;
++
++private:
++  /// Index of the largest prime base p, with L_p > stop / s
++  std::size_t maxBaseIdx_ = 0;
++};
++
++} // namespace
++
++#endif
+diff --git a/src/SievingPrimes.cpp b/src/SievingPrimes.cpp
+index 20982f1..e45e0e9 100644
+--- a/src/SievingPrimes.cpp
++++ b/src/SievingPrimes.cpp
+@@ -35,7 +35,7 @@ void SievingPrimes::init(Erat* erat,
+ {
+   ASSERT(PreSieve::getMaxPrime() >= 7);
+   uint64_t start = PreSieve::getMaxPrime() + 2;
+-  uint64_t stop = isqrt(erat->getStop());
++  uint64_t stop = erat->getMaxSievingPrime();
+   Erat::init(start, stop, sieveSize, memoryPool);
+ 
+   ASSERT(start % 2 == 1);
